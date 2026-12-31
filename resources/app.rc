@@ -1,0 +1,4 @@
+#include <windows.h>
+#include "resource.h"
+IDI_USBIPDADM ICON "usbipdadm.ico"
+1 RT_MANIFEST "app.manifest"

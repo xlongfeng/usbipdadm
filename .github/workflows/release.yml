@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing SemVer 2.0.0 tag without a prefix, for example 1.0.0-rc.1+build.7'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag
+        id: version
+        run: |
+          $version = & .\.github\scripts\validate-release-tag.ps1 -Tag $env:RELEASE_TAG
+          git show-ref --verify --quiet "refs/tags/$env:RELEASE_TAG"
+          if ($LASTEXITCODE -ne 0) { throw 'The release tag must already exist.' }
+          $tagCommit = git rev-parse "refs/tags/$env:RELEASE_TAG^{commit}"
+          $headCommit = git rev-parse HEAD
+          if ($tagCommit -ne $headCommit) { throw 'The checkout does not match the release tag.' }
+          "tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.IsPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nlohmann-json
+
+      - name: Configure, build, and test
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+      - name: Collect dependency licenses
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          prefix="$(cygpath -w "$MINGW_PREFIX")"
+          cmake -E make_directory 'build\licenses'
+          cmake -E copy "${prefix}\\share\\licenses\\json\\LICENSE.MIT" 'build\licenses\nlohmann-json.LICENSE'
+          cmake -E copy "${prefix}\\share\\licenses\\winpthreads\\COPYING" 'build\licenses\winpthreads.LICENSE'
+          cmake -E copy "${prefix}\\share\\licenses\\crt\\COPYING.MinGW-w64-runtime.txt" 'build\licenses\MinGW-w64-runtime.LICENSE'
+
+      - name: Create ZIP and checksum
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $archive = "dist\usbipdadm-$env:RELEASE_TAG-windows-x64.zip"
+          Compress-Archive -Path 'build\usbipdadm.exe', LICENSE, THIRD_PARTY_LICENSES, README.md, 'build\licenses' `
+            -DestinationPath $archive -Force
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path $archive -Leaf)" |
+            Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
+      IS_PRERELEASE: ${{ needs.build.outputs.prerelease }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist
+
+      - name: Create release
+        shell: pwsh
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object { $_.FullName })
+          $options = @('--verify-tag', '--generate-notes', '--title', "usbipdadm $env:RELEASE_TAG")
+          if ($env:IS_PRERELEASE -eq 'true') { $options += '--prerelease' }
+          gh release create $env:RELEASE_TAG @assets @options
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release publishing failed.' }

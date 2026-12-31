@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.24)
+project(usbipdadm VERSION 1.0.0 LANGUAGES CXX RC)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "usbipdadm requires Windows")
+endif()
+
+find_package(nlohmann_json 3.11 REQUIRED)
+
+add_library(usbipd_client STATIC src/usbipd.cpp)
+target_include_directories(usbipd_client PUBLIC src)
+target_compile_features(usbipd_client PUBLIC cxx_std_17)
+target_compile_definitions(usbipd_client PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(usbipd_client PUBLIC nlohmann_json::nlohmann_json)
+
+add_executable(usbipdadm WIN32 src/main.cpp resources/app.rc)
+target_include_directories(usbipdadm PRIVATE resources)
+target_link_libraries(usbipdadm PRIVATE usbipd_client comctl32)
+
+if(MINGW)
+    target_link_options(usbipdadm PRIVATE -municode -static -static-libgcc -static-libstdc++)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(usbipd_tests tests/client_tests.cpp)
+    target_link_libraries(usbipd_tests PRIVATE usbipd_client)
+    add_executable(fake_usbipd tests/fake_usbipd.cpp)
+    target_link_libraries(fake_usbipd PRIVATE nlohmann_json::nlohmann_json)
+    target_compile_features(fake_usbipd PRIVATE cxx_std_17)
+    if(MINGW)
+        target_link_options(usbipd_tests PRIVATE -static -static-libgcc -static-libstdc++)
+        target_link_options(fake_usbipd PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME client COMMAND usbipd_tests)
+    set_tests_properties(client PROPERTIES TIMEOUT 15)
+    find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell REQUIRED)
+    add_test(NAME release_tags COMMAND "${POWERSHELL_EXECUTABLE}"
+        -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_tests.ps1")
+    set_tests_properties(release_tags PROPERTIES TIMEOUT 15)
+endif()
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(usbipd_client PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(usbipdadm PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    if(BUILD_TESTING)
+        target_compile_options(usbipd_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_compile_options(fake_usbipd PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+endif()
+
+install(TARGETS usbipdadm RUNTIME DESTINATION bin)
